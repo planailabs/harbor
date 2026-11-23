@@ -156,6 +156,10 @@ pub struct HostBindDomainInput {
     #[serde(default)]
     pub subdomain_id: Option<Uuid>,
     pub hostname: String,
+    /// Proxy hosts only: put Cloudflare in front of the CNAME to the Harbor
+    /// edge. Off by default; Pages CNAMEs are always proxied.
+    #[serde(default)]
+    pub proxied: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -172,6 +176,10 @@ pub struct HostFixCnameInput {
     #[serde(default)]
     pub subdomain_id: Option<Uuid>,
     pub hostname: String,
+    /// Proxy hosts only: put Cloudflare in front of the CNAME to the Harbor
+    /// edge. Off by default; Pages CNAMEs are always proxied.
+    #[serde(default)]
+    pub proxied: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -460,10 +468,10 @@ async fn create_host_cname(
     hostname: &str,
     cname_target: &str,
     comment: &str,
-    // Whether Cloudflare should sit in front of the name: true for Pages,
-    // where Cloudflare *is* the origin; false for a proxy host, because the
-    // Harbor edge answers on that name and gets its own certificate for it
-    // over ACME, which it cannot do while Cloudflare terminates TLS in front.
+    // Whether Cloudflare should sit in front of the name: always for Pages,
+    // where Cloudflare *is* the origin; for a proxy host only when the caller
+    // asks. The edge's certificate comes over DNS-01, so it is issued either
+    // way, but a proxied name carries HTTP(S) only — no WebTransport/QUIC.
     proxied: bool,
 ) -> Result<(), ApiError> {
     let domain_cf = sqlx::query_as::<_, (Option<String>, Option<Uuid>)>(
@@ -1000,7 +1008,7 @@ pub async fn host_bind_domain(
             &input.hostname,
             &ad,
             "Proxy host",
-            false,
+            input.proxied,
         )
         .await?;
         // Provision certs for all of the host's bound domains in the background
@@ -1116,7 +1124,7 @@ pub async fn host_fix_cname(
             &input.hostname,
             &ad,
             "Proxy host",
-            false,
+            input.proxied,
         )
         .await
     }

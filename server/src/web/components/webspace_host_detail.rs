@@ -551,7 +551,7 @@ fn DomainBindingsSection(host_id: Uuid, kind: String, bindings: Vec<DomainBindin
                                                                 let hostname = hostname.clone();
                                                                 fixing.set(Some(bid));
                                                                 spawn(async move {
-                                                                    let _ = fix_cname(HostFixCnameInput { id: host_id, domain_id: did, subdomain_id: sub_id, hostname }).await;
+                                                                    let _ = fix_cname(HostFixCnameInput { id: host_id, domain_id: did, subdomain_id: sub_id, hostname, proxied: false }).await;
                                                                     fixing.set(None);
                                                                     refresh += 1;
                                                                 });
@@ -688,7 +688,7 @@ fn DomainBindingsSection(host_id: Uuid, kind: String, bindings: Vec<DomainBindin
                                             } else {
                                                 Uuid::parse_str(parts[1]).ok()
                                             };
-                                            match bind_domain(HostBindDomainInput { id: host_id, domain_id, subdomain_id, hostname }).await {
+                                            match bind_domain(HostBindDomainInput { id: host_id, domain_id, subdomain_id, hostname, proxied: false }).await {
                                                 Ok(()) => { selected_domain.set(String::new()); refresh += 1; }
                                                 Err(e) => error.set(Some(format!("{e}"))),
                                             }
