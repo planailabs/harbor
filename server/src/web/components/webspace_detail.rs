@@ -1304,7 +1304,12 @@ struct BasicAuthListOption {
 
 #[server]
 async fn load_basic_auth_lists(org_id: Uuid) -> Result<Vec<BasicAuthListOption>, ServerFnError> {
-    let _user = crate::web::user::current_user().await?;
+    let user = crate::web::user::current_user().await?;
+    // Authentication alone is not authorization: another org's list ids are
+    // what a cross-tenant basic-auth binding would need.
+    if !user.is_admin && !user.org_ids().contains(&org_id) {
+        return Err(ServerFnError::new("access denied"));
+    }
     let pool = crate::server_pool()?;
     let rows = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT id, name FROM basic_auth_lists WHERE organization_id = $1 ORDER BY name",

@@ -224,8 +224,10 @@ pub async fn credential_options_for_user(
 
 /// Authorize assigning `credential_id` to an item (rule for every write of a
 /// credential reference). Admins: always. Keeping the item's `current` value:
-/// always. An org credential: the caller must read its org. A global
-/// credential: admin only. Unknown ids get the generic "access denied".
+/// always. An org credential: the caller must **write** its org — a read
+/// member must not be able to point their org's resources at another org's
+/// credential and act through it. A global credential: admin only. Unknown
+/// ids get the generic "access denied".
 #[cfg(feature = "server")]
 pub(crate) async fn require_credential_use(
     pool: &sqlx::PgPool,
@@ -238,7 +240,7 @@ pub(crate) async fn require_credential_use(
     }
     match credential_org_opt(pool, credential_id).await? {
         Some(Some(oid)) => principal
-            .require_read(&oid)
+            .require_write(&oid)
             .map_err(|_| ApiError::forbidden("access denied")),
         Some(None) => Err(ApiError::forbidden(
             "only an admin can choose plan.ai's shared credentials",

@@ -441,15 +441,6 @@ pub fn harbor_router(pool: PgPool) -> Router<()> {
 
 // -- form / url helpers --
 
-fn url_host(u: &str) -> String {
-    u.strip_prefix("https://")
-        .or_else(|| u.strip_prefix("http://"))
-        .and_then(|s| s.split('/').next())
-        .map(|s| s.split(':').next().unwrap_or(s))
-        .unwrap_or("")
-        .to_lowercase()
-}
-
 fn urldecode(s: &str) -> String {
     let s = s.replace('+', " ");
     percent_encoding::percent_decode_str(&s)
@@ -466,14 +457,19 @@ fn parse_form(body: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// Parse and authorise a `cb` (callback) URL, returning a rebuilt base URL.
+///
+/// `cb` is where the browser is sent with a signed handoff token, so it must be
+/// the host it claims to be. Parsing the host by splitting the string let
+/// `https://site.example:443@evil.example/` pass the allow-list as
+/// `site.example` and then redirect to `evil.example` with the token; the
+/// destination is therefore rebuilt from the validated parts and the input
+/// string is never echoed.
+///
 /// True if `cb` points at a domain actually bound to a webspace using `list_id`.
-/// Blocks open-redirect via a forged callback host.
-async fn cb_host_ok(pool: &PgPool, list_id: Uuid, cb: &str) -> bool {
-    let host = url_host(cb);
-    if host.is_empty() {
-        return false;
-    }
-    sqlx::query_scalar::<_, i32>(
+async fn validated_cb(pool: &PgPool, list_id: Uuid, cb: &str) -> Option<String> {
+    let (host, path) = callback_url_parts(cb)?;
+    let bound = sqlx::query_scalar::<_, i32>(
         "SELECT 1 FROM webspaces w \
          JOIN webspace_hosts h ON h.id = w.webspace_host_id \
          JOIN webspace_host_domains whd ON whd.webspace_host_id = h.id \
@@ -487,12 +483,48 @@ async fn cb_host_ok(pool: &PgPool, list_id: Uuid, cb: &str) -> bool {
          LIMIT 1",
     )
     .bind(list_id)
-    .bind(host)
+    .bind(&host)
     .fetch_optional(pool)
     .await
     .ok()
     .flatten()
-    .is_some()
+    .is_some();
+    if !bound {
+        return None;
+    }
+    Some(format!("https://{host}{path}"))
+}
+
+/// The only shape a callback may have: HTTPS, a host, no userinfo, and a path
+/// that is the folder's basic-auth CGI entry point (the handoff is appended
+/// there, so any other path would be a way to drop the token elsewhere on the
+/// host). Pure so it is testable without a database.
+fn callback_url_parts(cb: &str) -> Option<(String, String)> {
+    let url = reqwest::Url::parse(cb).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/').to_string();
+    if !path.ends_with("/cgi-harbor/basic") && !path.ends_with("/cgi-webagency/basic") {
+        return None;
+    }
+    Some((host.to_string(), path))
+}
+
+/// A `back` URL is rendered as a link on the Harbor origin. Only an HTTPS URL
+/// without userinfo may be shown: `esc()` makes any string safe inside an
+/// attribute, but it cannot stop a `javascript:` scheme from running.
+fn safe_back(back: &str) -> Option<&str> {
+    let url = reqwest::Url::parse(back).ok()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some())
+    .then_some(back)
 }
 
 // -- sso/identity DB helpers --
@@ -730,13 +762,13 @@ async fn login_page(
 ) -> (CookieJar, Response) {
     let lang = lang(&headers);
     let back = q.get("back").cloned().unwrap_or_default();
-    let cb = q.get("cb").cloned().unwrap_or_default();
-    if !cb_host_ok(&pool, list_id, &cb).await {
+    let Some(cb) = validated_cb(&pool, list_id, &q.get("cb").cloned().unwrap_or_default()).await
+    else {
         return (
             jar,
             (StatusCode::BAD_REQUEST, "invalid callback").into_response(),
         );
-    }
+    };
     // Brute-force gate: a locked-out subnet only sees the countdown (which the
     // meta refresh reloads here when it expires).
     if let Some(secs) = locked_for(client_ip(&headers)) {
@@ -775,14 +807,13 @@ async fn login_submit(
     let password = form.get("password").cloned().unwrap_or_default();
     let keep = form.get("keep").map(|v| v == "on").unwrap_or(false);
     let back = form.get("back").cloned().unwrap_or_default();
-    let cb = form.get("cb").cloned().unwrap_or_default();
-
-    if !cb_host_ok(&pool, list_id, &cb).await {
+    let Some(cb) = validated_cb(&pool, list_id, &form.get("cb").cloned().unwrap_or_default()).await
+    else {
         return (
             jar,
             (StatusCode::BAD_REQUEST, "invalid callback").into_response(),
         );
-    }
+    };
     let ip = client_ip(&headers);
     // Refuse before touching credentials while the subnet is locked.
     if let Some(secs) = locked_for(ip) {
@@ -839,11 +870,16 @@ async fn logout_page(
     // The proxy already dropped this list from the identity before redirecting
     // here; this page is purely informational.
     let lang = lang(&headers);
-    let back = q.get("back").cloned().unwrap_or_default();
-    let cb = q.get("cb").cloned().unwrap_or_default();
-    if !cb.is_empty() && !cb_host_ok(&pool, list_id, &cb).await {
-        return (StatusCode::BAD_REQUEST, "invalid callback").into_response();
-    }
+    let back = safe_back(&q.get("back").cloned().unwrap_or_default())
+        .unwrap_or("")
+        .to_string();
+    let cb = match q.get("cb").cloned().unwrap_or_default() {
+        cb if cb.is_empty() => String::new(),
+        cb => match validated_cb(&pool, list_id, &cb).await {
+            Some(cb) => cb,
+            None => return (StatusCode::BAD_REQUEST, "invalid callback").into_response(),
+        },
+    };
     let login = format!("{cb}/login?back={}", enc(&back));
     let body = format!(
         "<h1 class=\"h-page\">{title}</h1>\
@@ -876,11 +912,13 @@ async fn profile_page(
     jar: CookieJar,
 ) -> Response {
     let lang = lang(&headers);
-    let back = q.get("back").cloned().unwrap_or_default();
-    let cb = q.get("cb").cloned().unwrap_or_default();
-    if !cb_host_ok(&pool, list_id, &cb).await {
+    let back = safe_back(&q.get("back").cloned().unwrap_or_default())
+        .unwrap_or("")
+        .to_string();
+    let Some(cb) = validated_cb(&pool, list_id, &q.get("cb").cloned().unwrap_or_default()).await
+    else {
         return (StatusCode::BAD_REQUEST, "invalid callback").into_response();
-    }
+    };
     let sso_id = sso_from_cookie(&pool, &jar).await;
     let this_user = match sso_id {
         Some(id) => sso_list_username(&pool, id, list_id).await,
@@ -1138,5 +1176,53 @@ mod password_tests {
         assert!(rehash, "legacy hash must be flagged for upgrade");
         let (bad, _) = verify_password(&legacy, "nope");
         assert!(!bad);
+    }
+}
+
+#[cfg(test)]
+mod redirect_target_tests {
+    use super::{callback_url_parts, safe_back};
+
+    #[test]
+    fn a_callback_must_be_the_host_it_names() {
+        // The userinfo trick: `site.example` passes the allow-list while the
+        // browser is sent to `evil.example` with the handoff token.
+        assert_eq!(
+            callback_url_parts("https://site.example:443@evil.example/"),
+            None
+        );
+        assert_eq!(callback_url_parts("https://site.example@evil.example/"), None);
+        // Dot segments are normalised by the URL parser, so the path is not
+        // the CGI entry point and the callback is refused.
+        assert_eq!(
+            callback_url_parts("https://evil.example/../site.example/"),
+            None
+        );
+        assert_eq!(callback_url_parts("http://site.example/"), None);
+        // The token is only ever handed to the CGI entry point.
+        assert_eq!(
+            callback_url_parts("https://site.example/anything-else"),
+            None
+        );
+        assert_eq!(callback_url_parts("javascript:alert(1)"), None);
+        assert_eq!(
+            callback_url_parts("https://site.example/mount/cgi-harbor/basic"),
+            Some((
+                "site.example".to_string(),
+                "/mount/cgi-harbor/basic".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn only_https_back_links_are_rendered() {
+        assert_eq!(
+            safe_back("https://site.example/admin?x=1"),
+            Some("https://site.example/admin?x=1")
+        );
+        assert_eq!(safe_back("javascript:alert(document.domain)"), None);
+        assert_eq!(safe_back("data:text/html,<script>alert(1)</script>"), None);
+        assert_eq!(safe_back("https://site.example@evil.example/"), None);
+        assert_eq!(safe_back("http://site.example/"), None);
     }
 }

@@ -69,11 +69,27 @@ async fn init_server() -> sqlx::PgPool {
         if !path.exists() {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
+                // A token in a world-writable directory (a dev config's /tmp
+                // path) can be planted or read by any local user; say so loudly.
+                #[cfg(unix)]
+                if let Ok(meta) = std::fs::metadata(parent) {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o002 != 0 {
+                        tracing::warn!(
+                            dir = %parent.display(),
+                            "internal token directory is world-writable; use a private directory"
+                        );
+                    }
+                }
             }
             use rand::Rng;
             let token_bytes: [u8; 32] = rand::rng().random();
             let token = hex::encode(token_bytes);
-            match std::fs::write(path, &token) {
+            // The token unlocks the whole internal API (every tenant's cert
+            // keys, the gate/basic-auth HMAC key). Create it group-readable at
+            // most: a plain `write` would leave it world-readable wherever the
+            // parent directory is not a 0750 systemd StateDirectory.
+            match internal_token_file(path, &token) {
                 Ok(()) => tracing::info!(path = %path.display(), "generated internal API token"),
                 Err(e) => {
                     tracing::error!(path = %path.display(), "failed to write internal token: {e}")
@@ -130,6 +146,21 @@ async fn init_server() -> sqlx::PgPool {
     plan_ai_auth::set_user_resolver(resolver);
 
     pool
+}
+
+/// Create the shared internal-API token file with mode 0640 (`create_new` so
+/// a pre-existing file is never silently adopted).
+#[cfg(feature = "server")]
+fn internal_token_file(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(path)?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()
 }
 
 #[cfg(feature = "server")]

@@ -119,7 +119,9 @@ fn build_strict_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent("harbor-reachability/1.0")
-        .redirect(reqwest::redirect::Policy::limited(5))
+        // No redirects: the target is tenant-controlled, and following one
+        // would let it steer the check at the edge's private network.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("failed to build strict HTTP client")
 }
@@ -130,7 +132,9 @@ fn build_insecure_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent("harbor-reachability/1.0")
-        .redirect(reqwest::redirect::Policy::limited(5))
+        // No redirects: the target is tenant-controlled, and following one
+        // would let it steer the check at the edge's private network.
+        .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(true)
         .build()
         .expect("failed to build insecure HTTP client")
@@ -151,59 +155,67 @@ async fn check_host(
     let mut proxy_ok = false;
     let mut error_message: Option<String> = None;
 
-    // Check HTTPS with strict TLS
-    match strict_client.get(&url).send().await {
-        Ok(resp) => {
-            ssl_ok = true;
-            http_ok = resp.status().is_success() || resp.status().is_redirection();
-        }
-        Err(e) => {
-            if e.is_connect() || e.is_timeout() {
-                // TLS or connection failure — try with insecure client to distinguish
-                // SSL error from total unreachability
-                error_message = Some(format!("{e}"));
-                match fallback_client.get(&url).send().await {
-                    Ok(resp) => {
-                        http_ok = resp.status().is_success() || resp.status().is_redirection();
-                        // ssl_ok stays false — TLS was invalid
-                    }
-                    Err(_) => {
-                        // Totally unreachable
-                    }
-                }
-            } else {
-                error_message = Some(format!("{e}"));
-            }
-        }
+    // A tenant controls its hostname's DNS: resolve it first so a name that
+    // points into the edge's own network cannot turn the checker into an
+    // internal port scanner (and the well-known body into a leak).
+    let target = crate::credentials::validate_outbound_url_resolved(&url).await;
+    if let Err(e) = &target {
+        error_message = Some(format!("{e}"));
     }
 
-    // Check .well-known/harbor.json (use the client appropriate for SSL status)
-    let wk_client = if ssl_ok {
-        strict_client
-    } else {
-        fallback_client
-    };
-    match wk_client.get(&well_known_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(body) = resp.text().await {
-                let expected_service = match host.kind.as_str() {
-                    "cloudflare" => "harbor-pages",
-                    _ => "harbor-proxy",
-                };
-                proxy_ok = body.contains(expected_service);
+    let wk_client = if ssl_ok { strict_client } else { fallback_client };
+
+    if target.is_ok() {
+        // Check HTTPS with strict TLS
+        match strict_client.get(&url).send().await {
+            Ok(resp) => {
+                ssl_ok = true;
+                http_ok = resp.status().is_success() || resp.status().is_redirection();
+            }
+            Err(e) => {
+                if e.is_connect() || e.is_timeout() {
+                    // TLS or connection failure — try with insecure client to
+                    // distinguish an SSL error from total unreachability.
+                    error_message = Some(format!("{e}"));
+                    match fallback_client.get(&url).send().await {
+                        Ok(resp) => {
+                            http_ok =
+                                resp.status().is_success() || resp.status().is_redirection();
+                            // ssl_ok stays false — TLS was invalid
+                        }
+                        Err(_) => {
+                            // Totally unreachable
+                        }
+                    }
+                } else {
+                    error_message = Some(format!("{e}"));
+                }
             }
         }
-        Ok(_) => {}
-        Err(e) => {
-            if error_message.is_none() {
-                error_message = Some(format!("well-known: {e}"));
+
+        // Check .well-known/harbor.json (use the client appropriate for SSL status)
+        match wk_client.get(&well_known_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(body) = resp.text().await {
+                    let expected_service = match host.kind.as_str() {
+                        "cloudflare" => "harbor-pages",
+                        _ => "harbor-proxy",
+                    };
+                    proxy_ok = body.contains(expected_service);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if error_message.is_none() {
+                    error_message = Some(format!("well-known: {e}"));
+                }
             }
         }
     }
 
     // Pages deployments made before the rename to Harbor carry the old marker
     // until they are deployed again.
-    if !proxy_ok && host.kind == "cloudflare" {
+    if !proxy_ok && host.kind == "cloudflare" && target.is_ok() {
         let legacy_url = format!("https://{}/.well-known/web-agency.json", host.hostname);
         if let Ok(resp) = wk_client.get(&legacy_url).send().await
             && resp.status().is_success()

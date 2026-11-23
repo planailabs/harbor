@@ -601,6 +601,15 @@ pub async fn webspace_create(
     if let Some(cred_id) = input.relay_credential_id {
         super::credentials::require_credential_use(pool, principal, cred_id, None).await?;
     }
+    if let Some(url) = &input.relay_url {
+        crate::credentials::validate_outbound_url_resolved(url)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("relay URL: {e}")))?;
+    }
+    validate_auth_mode(&input.auth_mode, input.auth_basic_list_id)?;
+    if let Some(list_id) = input.auth_basic_list_id {
+        require_own_basic_list(pool, principal, list_id, org_id).await?;
+    }
 
     let id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO webspaces (organization_id, webspace_host_id, name, path_prefix, hosting_type, runtime, relay_url, relay_credential_id, auth_mode, auth_basic_list_id, local_status) \
@@ -622,6 +631,46 @@ pub async fn webspace_create(
 
     crate::api::internal::notify_proxy_reload();
     Ok(id)
+}
+
+/// A folder may only gate on its own organization's basic-auth list (admins on
+/// any). Another org's list would make this folder's hostname a valid login
+/// callback for it, handing that tenant's handoff tokens to whoever runs the
+/// folder.
+#[cfg(feature = "server")]
+async fn require_own_basic_list(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    list_id: Uuid,
+    org_id: Uuid,
+) -> Result<(), ApiError> {
+    if principal.admin {
+        return Ok(());
+    }
+    let list_org = sqlx::query_scalar::<_, Uuid>(
+        "SELECT organization_id FROM basic_auth_lists WHERE id = $1",
+    )
+    .bind(list_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(super::internal)?
+    .ok_or_else(|| ApiError::bad_request("unknown basic-auth list"))?;
+    if list_org != org_id {
+        return Err(ApiError::bad_request("unknown basic-auth list"));
+    }
+    Ok(())
+}
+
+/// Valid auth mode, and `basic` always names a list (the route table fails
+/// closed if it does not).
+#[cfg(feature = "server")]
+fn validate_auth_mode(mode: &str, list_id: Option<Uuid>) -> Result<(), ApiError> {
+    match mode {
+        "none" | "oidc" => Ok(()),
+        "basic" if list_id.is_some() => Ok(()),
+        "basic" => Err(ApiError::bad_request("basic auth needs a credential list")),
+        _ => Err(ApiError::bad_request("invalid auth mode")),
+    }
 }
 
 /// A credential must have the expected type and be visible to the webspace's
@@ -730,6 +779,11 @@ pub async fn webspace_update(
         Some(raw) => normalize_path_prefix(raw)?,
         None => cur_path,
     };
+    if let Some(url) = &input.relay_url {
+        crate::credentials::validate_outbound_url_resolved(url)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("relay URL: {e}")))?;
+    }
     let relay_url = if input.relay_url.is_some() {
         input.relay_url
     } else if input.clear_relay_url == Some(true) {
@@ -750,6 +804,10 @@ pub async fn webspace_update(
     } else {
         cur_auth_list
     };
+    validate_auth_mode(&auth_mode, auth_basic_list_id)?;
+    if let Some(list_id) = auth_basic_list_id {
+        require_own_basic_list(pool, principal, list_id, org_id).await?;
+    }
     let tunnel_passthrough_host = input
         .tunnel_passthrough_host
         .unwrap_or(cur_tunnel_passthrough);

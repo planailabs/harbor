@@ -178,15 +178,32 @@ async fn reload_routes(
                         Route::Direct(entry.upstream)
                     };
 
+                    // Fail closed on anything unexpected: a typo'd or
+                    // forward-versioned mode, or a basic route with no list,
+                    // must not silently become an open route.
                     let auth = match entry.auth {
                         Some(a) if a.mode == "oidc" => AuthMode::Oidc {
                             org_id: a.org_id.unwrap_or_default(),
                         },
                         Some(a) if a.mode == "basic" => match a.basic_list_id {
                             Some(list_id) => AuthMode::Basic { list_id },
-                            None => AuthMode::None,
+                            None => {
+                                tracing::error!(
+                                    host = %entry.host,
+                                    "basic-auth route has no credential list; refusing the route"
+                                );
+                                AuthMode::Deny
+                            }
                         },
-                        _ => AuthMode::None,
+                        Some(a) => {
+                            tracing::error!(
+                                host = %entry.host,
+                                mode = %a.mode,
+                                "route names an unknown auth mode; refusing the route"
+                            );
+                            AuthMode::Deny
+                        }
+                        None => AuthMode::None,
                     };
 
                     let headers = entry
@@ -243,6 +260,7 @@ async fn reload_routes(
                             AuthMode::None => "none",
                             AuthMode::Oidc { .. } => "oidc",
                             AuthMode::Basic { .. } => "basic",
+                            AuthMode::Deny => "deny",
                         };
                         tracing::info!(host, path = %path_prefix, route = %route_desc, auth = auth_desc, "route");
                     }

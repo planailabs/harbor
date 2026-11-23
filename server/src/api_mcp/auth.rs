@@ -169,6 +169,10 @@ fn provider_for(issuer: &str, auth: Option<&plan_ai_auth::AuthConfig>) -> Provid
             groups_claim: None,
             liveliness_days: None,
             zitadel_org: None,
+            // No OIDC client: this fallback is only used to admit and resolve
+            // an already-introspected bearer, never to start a login.
+            client_id: String::new(),
+            hidden: true,
         })
 }
 

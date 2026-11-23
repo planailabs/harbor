@@ -765,14 +765,118 @@ async fn extract_tarball(src: std::path::PathBuf, dest: std::path::PathBuf) -> R
                     ));
                 }
             }
+            check_entry(&entry)?;
             entry
                 .unpack_in(&dest)
                 .map_err(|e| format!("unpack tar entry: {e}"))?;
         }
-        Ok(())
+        // tar creates links verbatim and resolves their parents at unpack
+        // time, so a link's text alone cannot say where it lands. Check the
+        // finished tree with the filesystem before anything can follow a link.
+        validate_extracted_tree(&dest)
     })
     .await
     .map_err(|e| format!("extract task panicked: {e}"))?
+}
+
+/// Check an archive entry before it is unpacked.
+///
+/// `tar`'s `unpack_in` keeps `..` out of entry paths and canonicalises each
+/// entry's parent against the destination, but it creates links with the
+/// archive's target verbatim. A tenant-supplied site could therefore ship
+/// `passwd -> /etc`, and the static server (which follows symlinks) would serve
+/// `/etc/passwd` — or wrangler would upload it to the tenant's Pages project.
+/// Absolute targets are refused here; every other link is checked against the
+/// finished tree by [`validate_extracted_tree`], which resolves it for real.
+/// Special files (device nodes, fifos, sockets) are refused outright: a static
+/// site has no use for them, and extraction runs privileged.
+fn check_entry<R: std::io::Read>(entry: &tar::Entry<R>) -> Result<(), String> {
+    let kind = entry.header().entry_type();
+    let path = entry
+        .path()
+        .map_err(|e| format!("read tar entry path: {e}"))?
+        .into_owned();
+    let allowed = kind.is_file()
+        || kind.is_dir()
+        || kind.is_symlink()
+        || kind.is_hard_link()
+        || kind.is_pax_global_extensions();
+    if !allowed {
+        return Err(format!(
+            "archive entry {} is a special file; only regular files, directories and links are allowed",
+            path.display()
+        ));
+    }
+    if kind.is_symlink() {
+        let target = entry
+            .link_name()
+            .map_err(|e| format!("read tar link target: {e}"))?
+            .ok_or_else(|| format!("archive link {} has no target", path.display()))?;
+        if target.is_absolute() {
+            return Err(format!(
+                "archive link {} points outside the extracted tree: {}",
+                path.display(),
+                target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an extracted tree whose links lead outside it.
+///
+/// A symlink's target cannot be judged from its text: `a -> .` makes a later
+/// `a/b -> ../../..` land far above the root, because tar creates the link at
+/// the *resolved* parent. Every link is therefore resolved with the filesystem
+/// once extraction is done, and the deploy is refused unless each one lands
+/// back inside the root. Runs before `inject_well_known`, which writes through
+/// whatever `.well-known` is.
+fn validate_extracted_tree(root: &std::path::Path) -> Result<(), String> {
+    /// A deploy this large is already at the disk floor; the cap is there so a
+    /// hostile archive cannot make this walk expensive.
+    const MAX_ENTRIES: usize = 1_000_000;
+
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return Err(format!(
+                    "archive has more than {MAX_ENTRIES} entries, refusing to deploy"
+                ));
+            }
+            // `symlink_metadata` never follows the link being inspected.
+            let meta = std::fs::symlink_metadata(entry.path())
+                .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.file_type().is_symlink() {
+                // `canonicalize` resolves the whole chain; a dangling link or a
+                // loop is an error, and a link out of the tree is a refusal.
+                let resolved = entry.path().canonicalize().map_err(|e| {
+                    format!(
+                        "archive link {} does not resolve to a file in the site: {e}",
+                        entry.path().display()
+                    )
+                })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(format!(
+                        "archive link {} points outside the extracted tree (it resolves to {})",
+                        entry.path().display(),
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read a gzip file's uncompressed-size estimate from its ISIZE trailer (last 4
@@ -907,4 +1011,141 @@ mod branch_tests {
         }
         assert!(!is_valid_branch(&"a".repeat(256)));
     }
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::extract_tarball;
+
+    type GzBuilder = tar::Builder<flate2::write::GzEncoder<std::fs::File>>;
+
+    /// Write a gzipped tarball built by `fill` and return its path.
+    fn tarball(dir: &std::path::Path, name: &str, fill: impl FnOnce(&mut GzBuilder)) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        fill(&mut builder);
+        builder.into_inner().unwrap().finish().unwrap();
+        path
+    }
+
+    fn append_link(builder: &mut GzBuilder, path: &str, target: &str, kind: tar::EntryType) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_cksum();
+        builder.append_link(&mut header, path, target).unwrap();
+    }
+
+    fn append_file(builder: &mut GzBuilder, path: &str, body: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(body.len() as u64);
+        header.set_cksum();
+        builder.append_data(&mut header, path, body).unwrap();
+    }
+
+    fn append_special(builder: &mut GzBuilder, path: &str, kind: tar::EntryType) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, std::io::empty()).unwrap();
+    }
+
+    fn extract(path: std::path::PathBuf, dest: std::path::PathBuf) -> Result<(), String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(extract_tarball(path, dest))
+    }
+
+    /// A tenant-supplied site must not be able to plant a link that the static
+    /// server (or wrangler) would follow out of the webroot.
+    #[test]
+    fn escaping_links_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("site");
+        let path = tarball(tmp.path(), "evil.tar.gz", |b| {
+            append_link(b, "passwd", "/etc", tar::EntryType::Symlink);
+        });
+        let err = extract(path, dest.clone()).unwrap_err();
+        assert!(err.contains("outside the extracted tree"), "got: {err}");
+        assert!(!dest.join("passwd").exists());
+    }
+
+    #[test]
+    fn parent_climbing_links_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A real file outside the site, so the link resolves but lands out of it.
+        std::fs::write(tmp.path().join("outside.txt"), b"secret").unwrap();
+        let path = tarball(tmp.path(), "evil.tar.gz", |b| {
+            append_link(b, "a/up", "../../outside.txt", tar::EntryType::Symlink);
+        });
+        let err = extract(path, tmp.path().join("site")).unwrap_err();
+        assert!(err.contains("outside the extracted tree"), "got: {err}");
+    }
+
+    /// The bypass a lexical target check misses: each `X -> .` link collapses a
+    /// level, so the last link's parent is the extraction root and a relative
+    /// climb of N `..` leaves the tree. Only resolving the finished tree sees it.
+    #[test]
+    fn stacked_collapsing_links_cannot_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tarball(tmp.path(), "evil.tar.gz", |b| {
+            append_link(b, "a", ".", tar::EntryType::Symlink);
+            append_link(b, "a/b", ".", tar::EntryType::Symlink);
+            append_link(b, "a/b/c", ".", tar::EntryType::Symlink);
+            append_link(b, "a/b/c/d", ".", tar::EntryType::Symlink);
+            append_link(b, "a/b/c/d/s", "../../../../", tar::EntryType::Symlink);
+        });
+        let err = extract(path, tmp.path().join("site")).unwrap_err();
+        assert!(err.contains("outside the extracted tree"), "got: {err}");
+    }
+
+    /// A dangling link is refused too: `inject_well_known` writes through
+    /// `.well-known`, so a link to a nonexistent outside path is still a way out.
+    #[test]
+    fn dangling_links_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tarball(tmp.path(), "dangling.tar.gz", |b| {
+            append_link(b, "missing", "nope/nothing", tar::EntryType::Symlink);
+        });
+        let err = extract(path, tmp.path().join("site")).unwrap_err();
+        assert!(err.contains("does not resolve"), "got: {err}");
+    }
+
+    #[test]
+    fn special_files_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tarball(tmp.path(), "fifo.tar.gz", |b| {
+            append_special(b, "fifo", tar::EntryType::Fifo);
+        });
+        let err = extract(path, tmp.path().join("site")).unwrap_err();
+        assert!(err.contains("special file"), "got: {err}");
+    }
+
+    /// Links that stay inside are still allowed: static builds use them.
+    #[test]
+    fn links_inside_the_tree_are_unpacked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("site");
+        let path = tarball(tmp.path(), "site.tar.gz", |b| {
+            append_file(b, "index.html", b"<h1>hi</h1>");
+            append_link(b, "current", "index.html", tar::EntryType::Symlink);
+        });
+        extract(path, dest.clone()).unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("index.html")).unwrap(),
+            b"<h1>hi</h1>"
+        );
+        let link = std::fs::read_link(dest.join("current")).unwrap();
+        assert_eq!(link, std::path::Path::new("index.html"));
+    }
+
 }

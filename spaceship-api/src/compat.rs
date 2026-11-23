@@ -118,6 +118,10 @@ impl SimpleClient {
         headers.insert("X-Api-Secret", HeaderValue::from_str(api_secret).unwrap());
         let http = reqwest::Client::builder()
             .default_headers(headers)
+        // The API base URL may be an operator override; a redirect would
+        // carry the key/secret to an address the server-side URL check never
+        // saw (see harbor-server credentials::validate_outbound_url).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
         Self {

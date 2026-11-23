@@ -1019,10 +1019,13 @@ pub async fn dns_record_delete(
     let org_id = super::owning_org(pool, "domains", input.domain_id, "domain").await?;
     principal.require_write(&org_id)?;
 
+    // The record must belong to the domain the caller was authorised for;
+    // otherwise a record id alone deletes another org's row.
     let cf_id = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT cloudflare_record_id FROM dns_records WHERE id = $1",
+        "SELECT cloudflare_record_id FROM dns_records WHERE id = $1 AND domain_id = $2",
     )
     .bind(input.id)
+    .bind(input.domain_id)
     .fetch_optional(pool)
     .await
     .map_err(super::internal)?
@@ -1044,8 +1047,9 @@ pub async fn dns_record_delete(
         }
     }
 
-    sqlx::query("DELETE FROM dns_records WHERE id = $1")
+    sqlx::query("DELETE FROM dns_records WHERE id = $1 AND domain_id = $2")
         .bind(input.id)
+        .bind(input.domain_id)
         .execute(pool)
         .await
         .map_err(super::internal)?;

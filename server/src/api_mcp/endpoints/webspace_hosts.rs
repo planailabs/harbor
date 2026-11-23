@@ -392,6 +392,45 @@ pub(crate) async fn host_org(
     .ok_or_else(|| ApiError::not_found("host not found"))
 }
 
+/// Refuse a domain (or subdomain) owned by another organization.
+///
+/// A binding routes that domain's names to this host and creates CNAMEs in its
+/// Cloudflare zone using that org's credential, so the domain must be the same
+/// org's as the host. One generic "not found" so ids cannot be probed.
+#[cfg(feature = "server")]
+async fn require_owned_domain(
+    pool: &sqlx::PgPool,
+    org_id: Uuid,
+    domain_id: Uuid,
+    subdomain_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let domain_org = sqlx::query_scalar::<_, Uuid>(
+        "SELECT organization_id FROM domains WHERE id = $1",
+    )
+    .bind(domain_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(super::internal)?
+    .ok_or_else(|| ApiError::not_found("domain not found"))?;
+    if domain_org != org_id {
+        return Err(ApiError::not_found("domain not found"));
+    }
+    if let Some(subdomain_id) = subdomain_id {
+        let parent = sqlx::query_scalar::<_, Uuid>(
+            "SELECT domain_id FROM subdomains WHERE id = $1",
+        )
+        .bind(subdomain_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(super::internal)?
+        .ok_or_else(|| ApiError::not_found("subdomain not found"))?;
+        if parent != domain_id {
+            return Err(ApiError::not_found("subdomain not found"));
+        }
+    }
+    Ok(())
+}
+
 /// The Cloudflare Pages project + credential for a cloudflare host live on its
 /// single main-folder webspace.
 #[cfg(feature = "server")]
@@ -910,6 +949,7 @@ pub async fn host_bind_domain(
 ) -> Result<(), ApiError> {
     let (org_id, kind) = host_org(pool, input.id).await?;
     principal.require_write(&org_id)?;
+    require_owned_domain(pool, org_id, input.domain_id, input.subdomain_id).await?;
 
     sqlx::query(
         "INSERT INTO webspace_host_domains (webspace_host_id, domain_id, subdomain_id) \
@@ -988,34 +1028,45 @@ pub async fn host_unbind_domain(
     let (org_id, kind) = host_org(pool, input.id).await?;
     principal.require_write(&org_id)?;
 
-    let binding = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
-        "SELECT domain_id, subdomain_id FROM webspace_host_domains WHERE id = $1",
+    // Scoped to this host: a binding id alone must not delete another host's
+    // (possibly another org's) binding, and the name whose CNAME is removed
+    // comes from the binding rather than from the caller.
+    let binding = sqlx::query_as::<_, (Uuid, Option<Uuid>, String)>(
+        "SELECT whd.domain_id, whd.subdomain_id, \
+                CASE WHEN s.name IS NOT NULL AND s.name != '@' \
+                     THEN s.name || '.' || d.name ELSE d.name END \
+         FROM webspace_host_domains whd \
+         JOIN domains d ON d.id = whd.domain_id \
+         LEFT JOIN subdomains s ON s.id = whd.subdomain_id \
+         WHERE whd.id = $1 AND whd.webspace_host_id = $2",
     )
     .bind(input.binding_id)
+    .bind(input.id)
     .fetch_optional(pool)
     .await
     .map_err(super::internal)?;
 
-    if let Some((domain_id, _)) = binding {
+    if let Some((domain_id, _subdomain_id, hostname)) = binding {
         if kind == "cloudflare" {
             if let Ok((project_name, cred_id)) = cloudflare_folder(pool, input.id).await {
                 if let Ok((client, account_id)) =
                     crate::credentials::cf_client_with_account(pool, cred_id).await
                 {
                     let _ = client
-                        .remove_pages_custom_domain(&account_id, &project_name, &input.hostname)
+                        .remove_pages_custom_domain(&account_id, &project_name, &hostname)
                         .await;
                 }
                 let cname_target = format!("{project_name}.pages.dev");
-                remove_host_cname(pool, domain_id, &input.hostname, &cname_target).await;
+                remove_host_cname(pool, domain_id, &hostname, &cname_target).await;
             }
         } else if let Some(ad) = harbor_domain() {
-            remove_host_cname(pool, domain_id, &input.hostname, &ad).await;
+            remove_host_cname(pool, domain_id, &hostname, &ad).await;
         }
     }
 
-    sqlx::query("DELETE FROM webspace_host_domains WHERE id = $1")
+    sqlx::query("DELETE FROM webspace_host_domains WHERE id = $1 AND webspace_host_id = $2")
         .bind(input.binding_id)
+        .bind(input.id)
         .execute(pool)
         .await
         .map_err(super::internal)?;
@@ -1033,6 +1084,7 @@ pub async fn host_fix_cname(
 ) -> Result<(), ApiError> {
     let (org_id, kind) = host_org(pool, input.id).await?;
     principal.require_write(&org_id)?;
+    require_owned_domain(pool, org_id, input.domain_id, input.subdomain_id).await?;
 
     if kind == "cloudflare" {
         let (project_name, cred_id) = cloudflare_folder(pool, input.id).await?;

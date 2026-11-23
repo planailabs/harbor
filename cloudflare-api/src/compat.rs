@@ -212,6 +212,10 @@ impl SimpleClient {
         );
         let http = reqwest::Client::builder()
             .default_headers(headers)
+        // The API base URL may be an operator override; a redirect would
+        // carry the bearer token to an address the server-side URL check
+        // never saw (see harbor-server credentials::validate_outbound_url).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
         Self {

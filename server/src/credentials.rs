@@ -45,6 +45,35 @@ fn validate_outbound_url_impl(url: &str, allow_private: bool) -> anyhow::Result<
     Ok(())
 }
 
+/// [`validate_outbound_url`] plus a DNS resolution: a literal-host check is
+/// bypassed by a name that resolves into a private range (`evil.example` →
+/// `169.254.169.254`), and every stored URL is a name until it is resolved.
+/// Call this right before an outbound request, in addition to — not instead
+/// of — the synchronous check.
+pub async fn validate_outbound_url_resolved(url: &str) -> anyhow::Result<()> {
+    validate_outbound_url(url)?;
+    if std::env::var("HARBOR_ALLOW_PRIVATE_APIS").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("invalid url: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("url has no host"))?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let mut resolved = false;
+    for addr in tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| anyhow::anyhow!("could not resolve {host}: {e}"))?
+    {
+        resolved = true;
+        reject_private_ip(addr.ip())?;
+    }
+    if !resolved {
+        anyhow::bail!("url host {host} did not resolve");
+    }
+    Ok(())
+}
+
 fn reject_private_ip(ip: IpAddr) -> anyhow::Result<()> {
     let blocked = match ip {
         IpAddr::V4(v4) => {
@@ -112,7 +141,10 @@ pub async fn cf_client(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing api_token"))?;
     Ok(match credential_api_url(&data)? {
-        Some(url) => cloudflare_api::compat::SimpleClient::with_base_url(url, token),
+        Some(url) => {
+            validate_outbound_url_resolved(url).await?;
+            cloudflare_api::compat::SimpleClient::with_base_url(url, token)
+        }
         None => cloudflare_api::compat::SimpleClient::new(token),
     })
 }
@@ -130,7 +162,10 @@ pub async fn cf_client_with_account(
         .ok_or_else(|| anyhow::anyhow!("missing api_token"))?;
     let configured = data["account_id"].as_str().unwrap_or("");
     let client = match credential_api_url(&data)? {
-        Some(url) => cloudflare_api::compat::SimpleClient::with_base_url(url, token),
+        Some(url) => {
+            validate_outbound_url_resolved(url).await?;
+            cloudflare_api::compat::SimpleClient::with_base_url(url, token)
+        }
         None => cloudflare_api::compat::SimpleClient::new(token),
     };
     let account_id = client.resolve_account_id(configured).await?;
@@ -163,7 +198,7 @@ pub async fn mac_mgmt_credential(pool: &PgPool, cred_id: Uuid) -> anyhow::Result
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing server_url"))?
         .to_string();
-    validate_outbound_url(&server_url)?;
+    validate_outbound_url_resolved(&server_url).await?;
     let token = data["token"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing token"))?
@@ -183,7 +218,7 @@ pub async fn changedetection_client(
     let api_url = data["api_url"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing api_url"))?;
-    validate_outbound_url(api_url)?;
+    validate_outbound_url_resolved(api_url).await?;
     let api_key = data["api_key"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing api_key"))?;
@@ -200,6 +235,9 @@ pub async fn changedetection_client(
     );
     let http = reqwest::ClientBuilder::new()
         .default_headers(headers)
+        // A redirect would carry the request (and the API key) to an address
+        // the check above never saw.
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
@@ -262,7 +300,10 @@ pub async fn spaceship_client(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing api_secret"))?;
     Ok(match credential_api_url(&data)? {
-        Some(url) => spaceship_api::compat::SimpleClient::with_base_url(url, key, secret),
+        Some(url) => {
+            validate_outbound_url_resolved(url).await?;
+            spaceship_api::compat::SimpleClient::with_base_url(url, key, secret)
+        }
         None => spaceship_api::compat::SimpleClient::new(key, secret),
     })
 }

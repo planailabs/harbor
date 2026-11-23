@@ -55,6 +55,10 @@ pub enum AuthMode {
     Basic {
         list_id: uuid::Uuid,
     },
+    /// Refuse every request. Used when the route table names an auth mode this
+    /// build does not understand, or a mode whose configuration is incomplete:
+    /// a gate must never be dropped because of a typo or a version skew.
+    Deny,
 }
 
 /// Which of the edge's security headers a folder gets (set per folder in the
@@ -89,6 +93,13 @@ pub struct RequestCtx {
     /// When set, this request is for a static folder served by the Harbor
     /// origin: passthrough Host and inject the internal token + this webspace id.
     origin_static: Option<String>,
+    /// The normalized request path (see [`normalize_path`]). Folder matching,
+    /// the mount strip and the forwarded URI all use this one value.
+    path: String,
+    /// The folder matched during `request_filter`, reused by `upstream_peer`.
+    /// Re-matching there could pick a different folder after a route reload,
+    /// i.e. authorize one route and proxy to another.
+    route: Option<Route>,
 }
 
 struct RelayCtx {
@@ -136,12 +147,69 @@ pub struct HarborProxy {
     pub client: reqwest::Client,
 }
 
+/// The one form of a request path the proxy routes, authorizes and forwards.
+///
+/// Folder matching is a byte-prefix test, so it must see the same path the
+/// upstream will act on. A raw path carrying an encoded separator or dot
+/// (`%2f`, `%5c`, `%2e`, `%00`) or a backslash is refused: an upstream that
+/// decodes it would otherwise serve a gated folder through an ungated mount.
+/// Dot segments are resolved, duplicate slashes collapsed, and matrix
+/// parameters (`;...`) dropped, so `/./admin`, `//admin` and `/admin;x/` all
+/// reach the gate that guards `/admin`.
+fn normalize_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%2e")
+        || lower.contains("%00")
+        // Encoded CR/LF/backslash: an upstream that decodes the path would
+        // take them as separators or smuggle them into its own logs.
+        || lower.contains("%0a")
+        || lower.contains("%0d")
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        let segment = segment.split(';').next().unwrap_or("");
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let mut path = String::with_capacity(raw.len());
+    for segment in &segments {
+        path.push('/');
+        path.push_str(segment);
+    }
+    if path.is_empty() {
+        path.push('/');
+    } else if raw.ends_with('/') && !path.ends_with('/') {
+        path.push('/');
+    }
+    Some(path)
+}
+
 /// True if `prefix` is a path-prefix of `path` ("/" matches everything).
 /// Trailing slashes on the prefix are ignored so "/static" and "/static/" both
 /// match "/static" and "/static/...".
 fn path_matches(prefix: &str, path: &str) -> bool {
     let prefix = prefix.trim_end_matches('/');
-    prefix.is_empty() || path == prefix || path.starts_with(&format!("{prefix}/"))
+    if prefix.is_empty() {
+        return true;
+    }
+    let (prefix, path) = (prefix.as_bytes(), path.as_bytes());
+    path.len() >= prefix.len()
+        && path[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && (path.len() == prefix.len() || path[prefix.len()] == b'/')
 }
 
 /// Pick the folder whose path prefix best matches `path`. `folders` must be
@@ -215,13 +283,24 @@ fn strip_mount_prefix(path: &str, prefix: &str) -> String {
     if prefix.is_empty() {
         return path.to_string();
     }
-    let stripped = path.strip_prefix(prefix).unwrap_or(path);
+    let stripped = if path.len() >= prefix.len()
+        && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        &path[prefix.len()..]
+    } else {
+        path
+    };
     if stripped.is_empty() {
         "/".to_string()
     } else {
         stripped.to_string()
     }
 }
+
+/// How many same-named cookies a gate will try. A browser sends at most a
+/// couple (e.g. one left over at another Path); anything beyond this is a
+/// request trying to turn one hit into thousands of internal API calls.
+const MAX_COOKIE_VALUES: usize = 4;
 
 /// The basic-auth control paths under a gated folder.
 const CGI_BASE: &str = "/cgi-harbor/basic";
@@ -239,10 +318,10 @@ impl HarborProxy {
         host: &str,
         mount: &str,
         list_id: uuid::Uuid,
+        path: &str,
     ) -> Result<bool> {
         let mp = mount_prefix_clean(mount);
-        let path_only = session.req_header().uri.path().to_string();
-        let sub = strip_mount_prefix(&path_only, mount);
+        let sub = strip_mount_prefix(path, mount);
         // Sites built before the rename to Harbor link to the old
         // `cgi-webagency/basic` paths; keep answering them.
         let sub = match sub.strip_prefix(LEGACY_CGI_BASE) {
@@ -267,17 +346,23 @@ impl HarborProxy {
             .get("cookie")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        for tok in cookie_values(cookies, "__basic_session") {
+        for tok in cookie_values(cookies, "__basic_session")
+            .into_iter()
+            .take(MAX_COOKIE_VALUES)
+        {
             if self.basic_verify_info(&tok, list_id).await.is_some() {
                 return Ok(false); // authorized — pass through
             }
         }
 
         // Unauthorized → start the login dance at the folder's cgi entrypoint.
-        let full = format!(
-            "https://{host}{}",
-            safe_path_and_query(&session.req_header().uri)
-        );
+        let query = session
+            .req_header()
+            .uri
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        let full = format!("https://{host}{path}{query}");
         let loc = format!(
             "https://{host}{mp}/cgi-harbor/basic/login?back={}",
             urlencoding::encode(&full)
@@ -470,7 +555,10 @@ impl HarborProxy {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let mut info = None;
-        for tok in cookie_values(cookies, "__basic_session") {
+        for tok in cookie_values(cookies, "__basic_session")
+            .into_iter()
+            .take(MAX_COOKIE_VALUES)
+        {
             info = self.basic_verify_info(&tok, list_id).await;
             if info.is_some() {
                 break;
@@ -544,6 +632,8 @@ impl HarborProxy {
         session: &mut Session,
         host: &str,
         org_id: &uuid::Uuid,
+        path: &str,
+        query_suffix: &str,
     ) -> Result<bool> {
         // 1. Check for existing proxy-gate cookie
         let cookies = session
@@ -557,13 +647,14 @@ impl HarborProxy {
         // not hide the valid one, or the gate redirects forever.
         if cookie_values(cookies, "__proxy_gate")
             .iter()
+            .take(MAX_COOKIE_VALUES)
             .any(|v| self.validate_gate_cookie(v, org_id))
         {
             return Ok(false); // valid session
         }
 
         // 2. Check for ?__pg_token= callback from proxy-gate
-        let path_query = safe_path_and_query(&session.req_header().uri);
+        let path_query = format!("{path}{query_suffix}");
         if let Some((sig, oid, exp_ts)) = parse_gate_params(&path_query) {
             if let Ok(expected_org) = uuid::Uuid::parse_str(&oid) {
                 if &expected_org == org_id && self.verify_hmac(&expected_org, exp_ts, &sig) {
@@ -667,9 +758,26 @@ impl ProxyHttp for HarborProxy {
             return Ok(true);
         }
 
+        let host = extract_host(session);
+        // One path for routing, authorization and forwarding: folder matching
+        // is a byte-prefix test, so it has to see what the upstream will act
+        // on. Ambiguous raw paths are refused rather than guessed at.
+        let Some(req_path) = normalize_path(session.req_header().uri.path()) else {
+            let lang = accept_lang(session);
+            let html = plan_ai_html::error_page(lang, "error-title", "error-body");
+            write_html(session, 400, html).await?;
+            return Ok(true);
+        };
+        ctx.path = req_path.clone();
+        let query_suffix = session
+            .req_header()
+            .uri
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+
         // Intercept .well-known/harbor.json on any routed host (before auth)
-        let path = session.req_header().uri.path();
-        if path == "/.well-known/harbor.json" {
+        if req_path == "/.well-known/harbor.json" {
             let body = b"{\"service\":\"harbor-proxy\"}";
             let mut resp = pingora::http::ResponseHeader::build(200, None).map_err(|e| {
                 pingora::Error::because(pingora::ErrorType::InternalError, "build 200 response", e)
@@ -683,26 +791,17 @@ impl ProxyHttp for HarborProxy {
             return Ok(true);
         }
 
-        let host = extract_host(session);
-        let req_path = session.req_header().uri.path().to_string();
-
         // Harbor's old hostnames: the same scheme, path and query on `domain`,
         // before any routing (they have no routes of their own).
         if self.redirect_domains.contains(&host) {
-            let location =
-                domain_redirect_location(is_tls(session), &self.domain, &session.req_header().uri);
+            let location = domain_redirect_location(
+                is_tls(session),
+                &self.domain,
+                &format!("{req_path}{query_suffix}"),
+            );
             self.send_redirect_status(session, 308, &location, None)
                 .await?;
             return Ok(true);
-        }
-
-        // Tarball uploads to the deploy API can stream for many minutes. The
-        // default downstream read timeout (60s) would abort them mid-upload, so
-        // give these requests up to an hour. Scoped to the deploy POST route.
-        if req_path.starts_with("/api/v1/deploy/")
-            && session.req_header().method == http::Method::POST
-        {
-            session.set_read_timeout(Some(std::time::Duration::from_secs(3600)));
         }
 
         // No route for this host at all → friendly "unknown domain" page (or a
@@ -734,24 +833,40 @@ impl ProxyHttp for HarborProxy {
             HostState::Known => {}
         }
 
+        // Tarball uploads to the deploy API can stream for many minutes. The
+        // default downstream read timeout (60s) would abort them mid-upload, so
+        // give these requests up to an hour — on Harbor's own host only, so a
+        // tenant (or an unknown host) cannot hold a connection open either.
+        if host == self.domain
+            && req_path.starts_with("/api/v1/deploy/")
+            && session.req_header().method == http::Method::POST
+        {
+            session.set_read_timeout(Some(std::time::Duration::from_secs(3600)));
+        }
+
         // Plain HTTP is only there to get the visitor onto TLS: a static update
         // feed served in the clear is an attacker-editable manifest. Unknown
         // hosts fall through above, since we hold no certificate to send them
         // to; the reachability marker is answered before this point.
         if !is_tls(session) {
-            let location = https_redirect_location(&host, &session.req_header().uri);
+            let location = https_redirect_location(&host, &format!("{req_path}{query_suffix}"));
             self.send_redirect_status(session, 301, &location, None)
                 .await?;
             return Ok(true);
         }
 
-        // Clone the matched folder's mount + auth so we don't hold the routes
-        // guard across awaits. Upstream selection happens in upstream_peer.
+        // Clone the matched folder so we don't hold the routes guard across
+        // awaits. The match (and therefore the gate) is stored in the context:
+        // upstream_peer must not re-match against a table that may have been
+        // reloaded since, or a request could be authorized as one folder and
+        // proxied to another.
         let (mount, auth, quic_upstream) = {
             let routes = self.routes.load();
             match host_folders(&routes, &host).and_then(|f| match_folder(f, &req_path)) {
-                Some((mount, _, auth, headers, quic_upstream)) => {
+                Some((mount, route, auth, headers, quic_upstream)) => {
                     ctx.headers = headers.clone();
+                    ctx.mount_prefix = mount.clone();
+                    ctx.route = Some(route.clone());
                     (mount.clone(), auth.clone(), quic_upstream.clone())
                 }
                 None if webtransport => {
@@ -764,10 +879,19 @@ impl ProxyHttp for HarborProxy {
 
         let blocked = match &auth {
             AuthMode::None => false,
-            AuthMode::Basic { list_id } => {
-                self.handle_basic(session, &host, &mount, *list_id).await?
+            AuthMode::Deny => {
+                tracing::error!(host = %host, path = %req_path, "route has no usable auth mode; refusing");
+                session.respond_error(403).await?;
+                return Ok(true);
             }
-            AuthMode::Oidc { org_id } => self.handle_oidc_auth(session, &host, org_id).await?,
+            AuthMode::Basic { list_id } => {
+                self.handle_basic(session, &host, &mount, *list_id, &req_path)
+                    .await?
+            }
+            AuthMode::Oidc { org_id } => {
+                self.handle_oidc_auth(session, &host, org_id, &req_path, &query_suffix)
+                    .await?
+            }
         };
         if blocked {
             return Ok(true);
@@ -782,11 +906,10 @@ impl ProxyHttp for HarborProxy {
                 session.respond_error(501).await?;
                 return Ok(true);
             };
-            let uri = &session.req_header().uri;
             let path = format!(
                 "{}{}",
-                strip_mount_prefix(uri.path(), &mount),
-                uri.query().map(|q| format!("?{q}")).unwrap_or_default()
+                strip_mount_prefix(&req_path, &mount),
+                query_suffix
             );
             session
                 .req_header_mut()
@@ -799,38 +922,36 @@ impl ProxyHttp for HarborProxy {
 
     async fn upstream_peer(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        let host = extract_host(session);
-        let req_path = session.req_header().uri.path().to_string();
-
-        let routes = self.routes.load();
-        match host_folders(&routes, &host).and_then(|f| match_folder(f, &req_path)) {
-            Some((mount, Route::Direct(upstream), ..)) => {
-                ctx.mount_prefix = mount.clone();
-                Ok(Box::new(HttpPeer::new(
-                    upstream.as_str(),
-                    false,
-                    String::new(),
-                )))
-            }
-            Some((
-                mount,
-                Route::Relay {
-                    upstream,
-                    url,
-                    relay_host,
-                    tls,
-                    sni,
-                    proxy_token,
-                    passthrough_host,
-                    basic_authorization,
-                    client_cert,
-                },
-                ..
-            )) => {
-                ctx.mount_prefix = mount.clone();
+        // The folder was chosen (and its gate run) in `request_filter`; reuse
+        // that choice. Re-matching here could pick a different folder after a
+        // route reload — authorizing one route and proxying to another.
+        let Some(route) = ctx.route.clone() else {
+            return Err(pingora::Error::because(
+                pingora::ErrorType::HTTPStatus(404),
+                "no route for this request",
+                pingora::Error::new(pingora::ErrorType::InternalError),
+            ));
+        };
+        match route {
+            Route::Direct(upstream) => Ok(Box::new(HttpPeer::new(
+                upstream.as_str(),
+                false,
+                String::new(),
+            ))),
+            Route::Relay {
+                upstream,
+                url,
+                relay_host,
+                tls,
+                sni,
+                proxy_token,
+                passthrough_host,
+                basic_authorization,
+                client_cert,
+            } => {
                 // Store relay info in context for upstream_request_filter
                 let path_prefix = url
                     .strip_prefix("https://")
@@ -849,37 +970,24 @@ impl ProxyHttp for HarborProxy {
                     host: relay_host.clone(),
                     proxy_token: proxy_token.clone(),
                     path_prefix,
-                    passthrough_host: *passthrough_host,
+                    passthrough_host,
                     basic_authorization: basic_authorization.clone(),
                 });
 
-                let mut peer = HttpPeer::new(upstream.as_str(), *tls, sni.clone());
+                let mut peer = HttpPeer::new(upstream.as_str(), tls, sni.clone());
                 peer.client_cert_key = client_cert.clone();
                 Ok(Box::new(peer))
             }
-            Some((
-                mount,
-                Route::StaticOrigin {
-                    upstream,
-                    webspace_id,
-                },
-                ..
-            )) => {
-                ctx.mount_prefix = mount.clone();
-                ctx.origin_static = Some(webspace_id.clone());
+            Route::StaticOrigin {
+                upstream,
+                webspace_id,
+            } => {
+                ctx.origin_static = Some(webspace_id);
                 Ok(Box::new(HttpPeer::new(
                     upstream.as_str(),
                     false,
                     String::new(),
                 )))
-            }
-            None => {
-                tracing::debug!(host = %host, "no route found");
-                Err(pingora::Error::because(
-                    pingora::ErrorType::HTTPStatus(404),
-                    "no route for this host",
-                    pingora::Error::new(pingora::ErrorType::InternalError),
-                ))
             }
         }
     }
@@ -903,7 +1011,18 @@ impl ProxyHttp for HarborProxy {
         let _ = upstream_request.insert_header("x-forwarded-proto", proto);
         let host = extract_host(session);
         if !host.is_empty() {
-            let _ = upstream_request.insert_header("x-forwarded-host", host);
+            let _ = upstream_request.insert_header("x-forwarded-host", &host);
+        }
+
+        // Forward the path the folder match and the gate saw, not the raw one:
+        // the two must agree or an upstream can normalize its way past a gate.
+        let query = upstream_request
+            .uri
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        if let Ok(uri) = format!("{}{query}", ctx.path).parse() {
+            upstream_request.set_uri(uri);
         }
 
         // Strip the folder mount prefix so a folder mounted at /api sees "/".
@@ -916,6 +1035,31 @@ impl ProxyHttp for HarborProxy {
                 .unwrap_or_default();
             if let Ok(uri) = format!("{stripped}{query}").parse() {
                 upstream_request.set_uri(uri);
+            }
+        }
+
+        // Direct/static routes: the upstream sees a `Host` that names the host
+        // the edge routed on. A valid `host:port` is kept as sent; anything
+        // else (userinfo, a second colon, control characters) is replaced with
+        // the routed hostname, so the proxy and the app cannot disagree on the
+        // authority. Relay routes rewrite Host below; a passthrough tunnel
+        // deliberately keeps the visitor's.
+        if ctx.relay.is_none() && !host.is_empty() {
+            // Inspect the header Pingora will actually send (for HTTP/2 it is
+            // synthesised from `:authority`, port included).
+            let raw = upstream_request
+                .headers
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let bytes = raw.as_bytes();
+            let keep = bytes.len() >= host.len()
+                && bytes[..host.len()].eq_ignore_ascii_case(host.as_bytes())
+                && (bytes.len() == host.len()
+                    || (bytes[host.len()] == b':'
+                        && bytes[host.len() + 1..].iter().all(u8::is_ascii_digit)));
+            if !keep {
+                let _ = upstream_request.insert_header("host", &host);
             }
         }
 
@@ -1158,15 +1302,15 @@ fn names_frame_ancestors(csp: &str) -> bool {
 }
 
 /// Where a request for a redirect domain is sent: the same scheme, path and
-/// query on Harbor's `domain`.
-fn domain_redirect_location(tls: bool, domain: &str, uri: &http::Uri) -> String {
+/// query on Harbor's `domain`. `path_and_query` is the normalized path.
+fn domain_redirect_location(tls: bool, domain: &str, path_and_query: &str) -> String {
     let scheme = if tls { "https" } else { "http" };
-    format!("{scheme}://{domain}{}", safe_path_and_query(uri))
+    format!("{scheme}://{domain}{path_and_query}")
 }
 
 /// Where a plain-HTTP request is sent: the same path and query on HTTPS.
-fn https_redirect_location(host: &str, uri: &http::Uri) -> String {
-    format!("https://{host}{}", safe_path_and_query(uri))
+fn https_redirect_location(host: &str, path_and_query: &str) -> String {
+    format!("https://{host}{path_and_query}")
 }
 
 /// Extract path+query from a URI, handling both origin-form (`/path?q=1`)
@@ -1343,33 +1487,75 @@ mod tests {
 
     #[test]
     fn redirect_domain_keeps_scheme_path_and_query() {
-        let loc = |tls: bool, uri: &str| {
-            domain_redirect_location(tls, "harbor.plan.ai", &uri.parse().unwrap())
-        };
+        let loc = |tls: bool, pq: &str| domain_redirect_location(tls, "harbor.plan.ai", pq);
         assert_eq!(
             loc(true, "/harbor/basic/profile?x=1"),
             "https://harbor.plan.ai/harbor/basic/profile?x=1"
         );
         assert_eq!(loc(false, "/"), "http://harbor.plan.ai/");
         assert_eq!(
-            loc(true, "https://agency.plan.ai/api/v1?a=b"),
+            loc(true, "/api/v1?a=b"),
             "https://harbor.plan.ai/api/v1?a=b"
         );
     }
 
     #[test]
     fn https_redirect_keeps_path_and_query() {
-        let loc = |uri: &str| https_redirect_location("feeds.example.com", &uri.parse().unwrap());
+        let loc = |pq: &str| https_redirect_location("feeds.example.com", pq);
         assert_eq!(
             loc("/manifest.json?channel=test"),
             "https://feeds.example.com/manifest.json?channel=test"
         );
         assert_eq!(loc("/"), "https://feeds.example.com/");
-        // Absolute-form requests (Pingora may hand us these) keep the path too.
-        assert_eq!(
-            loc("http://feeds.example.com/files/a.bin"),
-            "https://feeds.example.com/files/a.bin"
-        );
+    }
+
+    #[test]
+    fn paths_are_normalized_before_matching() {
+        // One form for every folder: an ungated mount must not become a way
+        // into a gated one because the upstream normalizes differently.
+        for (raw, want) in [
+            ("/", "/"),
+            ("//admin/users", "/admin/users"),
+            ("/./admin", "/admin"),
+            ("/x/../admin/users", "/admin/users"),
+            ("/admin;jsessionid=1/users", "/admin/users"),
+            ("/a//b/", "/a/b/"),
+            ("/../admin", "/admin"),
+            ("/%41%42", "/%41%42"),
+        ] {
+            assert_eq!(super::normalize_path(raw).as_deref(), Some(want), "{raw}");
+        }
+        // Ambiguous targets are refused, not guessed at.
+        for raw in [
+            "/x/%2e%2e/admin",
+            "/admin%2fusers",
+            "/admin%5cusers",
+            "/a%00b",
+            "/a\\b",
+            "/a%0Ab",
+            "admin",
+        ] {
+            assert_eq!(super::normalize_path(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_match_is_case_insensitive_and_boundary_aware() {
+        use super::{match_folder, path_matches, strip_mount_prefix, AuthMode, Folder, Route};
+        assert!(path_matches("/admin", "/admin"));
+        assert!(path_matches("/admin", "/admin/users"));
+        assert!(path_matches("/admin", "/ADMIN/users"));
+        assert!(!path_matches("/admin", "/administrator"));
+        assert!(path_matches("/", "/anything"));
+        assert_eq!(strip_mount_prefix("/ADMIN/users", "/admin"), "/users");
+        assert_eq!(strip_mount_prefix("/admin", "/admin"), "/");
+
+        let folder = |prefix: &str| -> Vec<Folder> {
+            vec![(prefix.into(), Route::Direct(prefix.into()), AuthMode::None, Default::default(), None)]
+        };
+        let folders = folder("/admin");
+        assert!(match_folder(&folders, "/ADMIN/users").is_some());
+        assert!(match_folder(&folders, "/administrator").is_none());
     }
 
     #[test]

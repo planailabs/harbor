@@ -219,6 +219,9 @@ async fn get_or_mint_proxy_token(
     // take every route down with it.
     static MINT_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
+            // The mint endpoint is a fixed API path; a redirect would send the
+            // fleet admin token somewhere the URL check never saw.
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(5))
             .build()
@@ -844,6 +847,27 @@ fn sign_proxy_gate(internal_token: &str, org_id: uuid::Uuid, expiry_ts: i64) -> 
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// The parts of a proxy-gate return URL that may be trusted: host and
+/// path+query. HTTPS only, no userinfo — the host is used for the org lookup
+/// and the browser is sent back to that same host, so the two cannot disagree
+/// (`https://gated.example:443@evil.example/` split into a lookup for
+/// `gated.example` and a redirect to `evil.example`). The fragment is dropped.
+fn gate_return_url(raw: &str) -> Option<(String, String)> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let path_and_query = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    Some((host.to_string(), path_and_query))
+}
+
 #[derive(serde::Deserialize)]
 pub struct ProxyGateParams {
     return_url: String,
@@ -883,14 +907,12 @@ pub async fn proxy_gate(
         );
     };
 
-    // Parse hostname from return_url
-    let return_url = &params.return_url;
-    let Some(hostname) = return_url
-        .strip_prefix("https://")
-        .or_else(|| return_url.strip_prefix("http://"))
-        .and_then(|s| s.split('/').next())
-        .and_then(|s| s.split(':').next())
-    else {
+    // Parse the return URL with a URL parser, not by splitting the string: the
+    // host that is looked up must be the host the browser is actually sent to.
+    // Splitting let `https://gated.example:443@evil.example/` look up
+    // `gated.example` and then redirect to `evil.example`, handing the signed
+    // gate token (24 h of access to the org's OIDC folders) to an attacker.
+    let Some((hostname, path_and_query)) = gate_return_url(&params.return_url) else {
         return err(StatusCode::BAD_REQUEST, "error-title", "error-body");
     };
 
@@ -921,7 +943,7 @@ pub async fn proxy_gate(
             let hit = rows
                 .iter()
                 .find(|(_, mode)| mode == "oidc")
-                .or_else(|| rows.first().filter(|_| is_preview_host(hostname)));
+                .or_else(|| rows.first().filter(|_| is_preview_host(&hostname)));
             match hit {
                 Some((org_id, _)) => *org_id,
                 None => {
@@ -968,10 +990,11 @@ pub async fn proxy_gate(
     let expiry_ts = chrono::Utc::now().timestamp() + 300; // 5 minutes
     let sig = sign_proxy_gate(internal_token, org_id, expiry_ts);
 
-    // Append gate params to return_url
-    let separator = if return_url.contains('?') { "&" } else { "?" };
-    let redirect =
-        format!("{return_url}{separator}__pg_token={sig}&__pg_oid={org_id}&__pg_exp={expiry_ts}");
+    // Append the gate params to the rebuilt destination.
+    let separator = if path_and_query.contains('?') { "&" } else { "?" };
+    let redirect = format!(
+        "https://{hostname}{path_and_query}{separator}__pg_token={sig}&__pg_oid={org_id}&__pg_exp={expiry_ts}"
+    );
 
     axum::response::Redirect::temporary(&redirect).into_response()
 }
@@ -1018,7 +1041,27 @@ async fn sse_events(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_auth_info, is_preview_host};
+    use super::{build_auth_info, gate_return_url, is_preview_host};
+
+    #[test]
+    fn a_gate_return_url_cannot_point_somewhere_else() {
+        // The userinfo trick: the org lookup sees `gated.example` while the
+        // browser would be sent to `evil.example` with the signed gate token.
+        assert_eq!(
+            gate_return_url("https://gated.example:443@evil.example/"),
+            None
+        );
+        assert_eq!(gate_return_url("http://gated.example/"), None);
+        assert_eq!(gate_return_url("javascript:alert(1)"), None);
+        assert_eq!(
+            gate_return_url("https://gated.example/private?x=1#frag"),
+            Some(("gated.example".to_string(), "/private?x=1".to_string()))
+        );
+        assert_eq!(
+            gate_return_url("https://gated.example"),
+            Some(("gated.example".to_string(), "/".to_string()))
+        );
+    }
 
     #[test]
     fn preview_hosts_are_recognised() {

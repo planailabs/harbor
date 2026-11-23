@@ -52,11 +52,17 @@ struct SubdomainOption {
 
 #[server]
 async fn list_domains_for_binding(host_id: Uuid) -> Result<Vec<DomainOption>, ServerFnError> {
-    let _user = crate::web::user::current_user().await?;
+    let user = crate::web::user::current_user().await?;
     let pool = crate::server_pool()?;
     let (org_id, _kind) = crate::api_mcp::endpoints::webspace_hosts::host_org(&pool, host_id)
         .await
         .map_err(crate::web::user::to_serverfn)?;
+    // Authentication alone is not authorization: a foreign host id must not
+    // reveal another org's domain ids, names and Cloudflare zone ids (which
+    // are also what a cross-org domain binding needs).
+    if !user.is_admin && !user.org_ids().contains(&org_id) {
+        return Err(ServerFnError::new("access denied"));
+    }
 
     let rows = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
         "SELECT id, name, cloudflare_zone_id FROM domains WHERE organization_id = $1 ORDER BY name",
