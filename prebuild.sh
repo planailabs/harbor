@@ -25,7 +25,23 @@ upload() {
 }
 
 build() {
-  nix build ".#$1" -o "result-$2"
+  # A cold `harbor-server` build prints nothing for 30-60 minutes, and GitLab
+  # fails a running job that sends no trace updates for ~30 minutes
+  # (`failure_reason: no_updates_running`). Pipeline 3621 / job 9029 died that
+  # way in the middle of the harbor-server derivation with no failing command,
+  # so keep the trace alive while the build runs.
+  local heartbeat
+  ( while sleep 60; do
+      printf '[heartbeat] nix build .#%s still running after %ss\n' "$1" "$SECONDS"
+    done ) &
+  heartbeat=$!
+  local status=0
+  nix build ".#$1" -o "result-$2" || status=$?
+  kill "$heartbeat" 2>/dev/null || true
+  wait "$heartbeat" 2>/dev/null || true
+  if [ "$status" -ne 0 ]; then
+    return "$status"
+  fi
   upload "harbor/$2" "result-$2"
   rm -f "result-$2"
 }
