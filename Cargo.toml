@@ -1,5 +1,5 @@
 [workspace]
-members = ["common", "common/plan-ai-actions", "common/plan-ai-api-mcp", "common/plan-ai-api-mcp-macros", "common/plan-ai-auth", "common/plan-ai-chat", "common/plan-ai-chat-ui", "common/plan-ai-html", "changedetection-api", "cloudflare-api", "dataforseo-api", "mocks/mock-changedetection", "mocks/mock-cloudflare", "mocks/mock-spaceship", "proxy", "server", "spaceship-api", "upload-cli"]
+members = ["common", "common/plan-ai-actions", "common/plan-ai-api-mcp", "common/plan-ai-api-mcp-macros", "common/plan-ai-code-mcp", "common/plan-ai-auth", "common/plan-ai-chat", "common/plan-ai-chat-ui", "common/plan-ai-html", "changedetection-api", "cloudflare-api", "dataforseo-api", "mocks/mock-changedetection", "mocks/mock-cloudflare", "mocks/mock-spaceship", "proxy", "server", "spaceship-api", "upload-cli"]
 # plan-ai-design is consumed by path (design/ submodule). mac-mgmt excludes
 # common/plan-ai-actions from its workspace, so the design/ path only needs
 # to resolve here.

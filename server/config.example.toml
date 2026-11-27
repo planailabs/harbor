@@ -118,3 +118,12 @@ encryption_key = "CHANGE_ME_base64_encoded_32_byte_key"
 # project_id = "xxx"
 # client_id = "xxx"       # the project's API application (introspection)
 # client_secret = "xxx"
+
+# Code-mode MCP (`search` + `execute` on /mcp, alone on /mcp/code): limits per
+# run. All optional; these are the defaults.
+# [code_mcp]
+# timeout = "5m"
+# memory = 67108864        # QuickJS heap, bytes
+# max_calls = 200
+# max_result = 5242880     # result JSON, bytes
+# confirm_ttl = "10m"      # how long a destructive-call confirm token stays valid

@@ -446,15 +446,17 @@ fn main() {
             );
 
             // Hybrid HTTP-API + MCP surface (plan-ai-api-mcp): REST at /api/v1/*,
-            // OpenAPI+Swagger at /api/v1/docs, MCP at /mcp. Bearer-token auth is
-            // handled in-handler, so — like deploy/internal — these must NOT sit
-            // behind the OIDC require_auth layer.
+            // OpenAPI+Swagger at /api/v1/docs, MCP at /mcp, code-mode MCP at
+            // /mcp/code. Bearer-token auth is handled in-handler, so — like
+            // deploy/internal — these must NOT sit behind the OIDC require_auth layer.
             let api_mcp_registry =
                 crate::api_mcp::shared_registry(crate::server_pool().expect("pool for api-mcp"));
             let api_mcp_http =
                 api_mcp_registry.http_router(crate::server_pool().expect("pool for api-mcp http"));
             let mcp_service =
                 api_mcp_registry.mcp_service(crate::server_pool().expect("pool for mcp"));
+            let code_mcp_service =
+                api_mcp_registry.code_mcp_service(crate::server_pool().expect("pool for code mcp"));
 
             // Server spans + request-duration metric. Applied per router (not
             // over the dispatch service below) so the matched route template is
@@ -477,6 +479,8 @@ fn main() {
                 .merge(api_mcp_http)
                 .route_service("/mcp", mcp_service.clone())
                 .route_service("/mcp/", mcp_service)
+                .route_service("/mcp/code", code_mcp_service.clone())
+                .route_service("/mcp/code/", code_mcp_service)
                 .merge(web_router);
             let harbor_router = observe(harbor_router);
 

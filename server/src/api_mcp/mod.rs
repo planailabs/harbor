@@ -130,10 +130,12 @@ pub fn build_registry(pool: sqlx::PgPool) -> plan_ai_api_mcp::Registry<sqlx::PgP
     let auth = Arc::new(auth::BearerAuthenticator::new(pool.clone(), crate::config::try_config().and_then(|c| c.zitadel_bearer.as_ref())));
     let mut reg = Registry::new(auth)
         .info("Harbor API", env!("CARGO_PKG_VERSION"))
+        .code_limits(crate::config::try_config().map(|c| c.code_mcp.clone()).unwrap_or_default())
         .instructions(
             "Harbor admin API. Authenticate with a Bearer token (kind='admin' for global \
              access, or kind='api' scoped to an organization) or a signed-in user's Zitadel \
-             token (their organizations). Tools are named <entity>_<action>, e.g. domain_list.",
+             token (their organizations). Tools are named <entity>_<action>, e.g. domain_list; \
+             or script many calls at once with `search` + `execute` (code mode, also alone at /mcp/code).",
         );
 
     {
@@ -1236,6 +1238,37 @@ mod tests {
             .expect("lazy pool");
         let registry = build_registry(pool.clone());
         let _ = registry.http_router(pool);
+    }
+
+    /// Code mode turns harbor's endpoints into classes with refs, and keeps
+    /// admin-only methods from non-admins.
+    #[tokio::test]
+    async fn code_mode_classes_from_real_schemas() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        let registry = build_registry(pool);
+        let admin = plan_ai_api_mcp::Principal::admin("root@plan.ai");
+        let dts = registry.code_types(&admin);
+        for want in [
+            "declare class Domain {",
+            "deployCloudflare(",
+            "static bulkSetSslMode(",
+            "readonly organization: OrganizationRef;",
+            "declare class WebspaceHost {",
+            "bindDomain(",
+            "declare class DnsRecord {",
+        ] {
+            assert!(dts.contains(want), "missing {want:?} in code-mode types");
+        }
+        let org = uuid::Uuid::from_u128(1);
+        let member = plan_ai_api_mcp::Principal::scoped("ada@acme.io", [org].into(), [org].into());
+        assert!(!registry.code_types(&member).contains("bulkSetSslMode"));
+        let desc: usize = registry.code_tools(&admin).iter().map(|t| t.description.as_ref().map_or(0, |d| d.len())).sum();
+        if std::env::var_os("DUMP_CODE_TYPES").is_some() {
+            eprintln!("{dts}");
+        }
+        eprintln!("code mode (admin): {} bytes of .d.ts, {desc} bytes of tool descriptions", dts.len());
     }
 
     /// Admin-only tools aren't shown to an org member or an org token; their

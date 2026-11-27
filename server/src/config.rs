@@ -23,6 +23,9 @@ pub struct ServerConfig {
     pub models: Vec<LlmModelEntry>,
     /// Accept signed-in users' Zitadel access tokens on the API / MCP.
     pub zitadel_bearer: Option<ZitadelBearerConfig>,
+    /// `[code_mcp]` — limits for code-mode `execute`/`search` runs.
+    #[serde(default)]
+    pub code_mcp: plan_ai_api_mcp::CodeLimits,
 }
 
 /// `[zitadel_bearer]` — a plan.ai user's own Zitadel access token (e.g. the
